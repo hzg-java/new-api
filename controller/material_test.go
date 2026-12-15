@@ -2,6 +2,8 @@ package controller
 
 import (
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
@@ -1447,55 +1449,10 @@ func TestMobileCloudVideoPluginContract(t *testing.T) {
 	}
 }
 
-type materialVideoPreparer func(context.Context, int, *model.Channel, any) (any, []service.MaterialPreparationIssue, *service.MaterialReservation, error)
-
-func checkInactiveMaterialVideoConfig(t *testing.T, db *gorm.DB, stored model.Option, userID int, bound, other *model.Channel, body any, prepareProvider materialVideoPreparer) {
-	t.Helper()
-	ciphertext := base64.StdEncoding.EncodeToString(make([]byte, 32))
-	for _, tc := range []struct {
-		name, raw string
-		invalid   bool
-	}{
-		{"legacy v1", "v1." + ciphertext, false},
-		{"legacy v2", fmt.Sprintf("v2.%d.%s", bound.Id, ciphertext), false},
-		{"short v1", "v1.AQ==", true},
-		{"invalid v2", fmt.Sprintf("v2.%d.!", bound.Id), true},
-		{"invalid binding", "v2.0." + ciphertext, true},
-		{"corrupt JSON", `{"channel_id":`, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			require.NoError(t, db.Model(&model.Option{}).Where("key = ?", stored.Key).Update("value", tc.raw).Error)
-			t.Cleanup(func() {
-				require.NoError(t, db.Model(&model.Option{}).Where("key = ?", stored.Key).Update("value", stored.Value).Error)
-			})
-			for _, target := range []*model.Channel{bound, other} {
-				fingerprint, err := service.VideoMaterialIntegrationFingerprint(target.Id)
-				if tc.invalid {
-					require.Error(t, err)
-				} else {
-					require.NoError(t, err)
-				}
-				assert.Empty(t, fingerprint)
-				for _, prepare := range []materialVideoPreparer{prepareProvider, service.PrepareVideoMaterialRequest} {
-					prepared, issues, reservation, err := prepare(t.Context(), userID, target, body)
-					assert.Nil(t, reservation)
-					if tc.invalid {
-						require.Error(t, err)
-						assert.Nil(t, prepared)
-						continue
-					}
-					require.NoError(t, err)
-					assert.Equal(t, body, prepared)
-					assert.Empty(t, issues)
-				}
-			}
-		})
-	}
-}
-
 func TestMobileCloudVideoRejectsChangedDestination(t *testing.T) {
 	db, _ := setupAdminMaterialPostgres(t)
 	t.Setenv("MOBILE_CLOUD_MATERIAL_TEST_ENABLED", "true")
+	t.Setenv("MOBILE_CLOUD_MATERIAL_MASTER_KEY", "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=")
 	channel := model.Channel{Name: "bound video account", Key: "account-a", BaseURL: common.GetPointer("https://video.example"), Status: 1}
 	require.NoError(t, db.Create(&channel).Error)
 	require.NoError(t, db.Where("key IN ?", []string{model.MobileCloudMaterialConfigOption, model.TopenRouterMaterialConfigOption}).Delete(&model.Option{}).Error)
@@ -1517,7 +1474,74 @@ func TestMobileCloudVideoRejectsChangedDestination(t *testing.T) {
 	assert.Nil(t, reservation)
 	var stored model.Option
 	require.NoError(t, db.Where("key = ?", model.MobileCloudMaterialConfigOption).First(&stored).Error)
-	checkInactiveMaterialVideoConfig(t, db, stored, 1, &channel, &otherChannel, body, service.PrepareMobileCloudVideoBody)
+	t.Run("legacy encrypted configuration", func(t *testing.T) {
+		key, err := base64.StdEncoding.DecodeString(os.Getenv("MOBILE_CLOUD_MATERIAL_MASTER_KEY"))
+		require.NoError(t, err)
+		block, err := aes.NewCipher(key)
+		require.NoError(t, err)
+		aead, err := cipher.NewGCM(block)
+		require.NoError(t, err)
+		legacyConfig := config
+		legacyConfig.ChannelFingerprint = service.MobileCloudVideoChannelFingerprint(&channel)
+		plain, err := common.Marshal(legacyConfig)
+		require.NoError(t, err)
+		nonce := make([]byte, aead.NonceSize())
+		sealed := aead.Seal(nonce, nonce, plain, []byte(model.MobileCloudMaterialConfigOption+":v1"))
+		require.NoError(t, db.Model(&model.Option{}).Where("key = ?", stored.Key).Update("value", "v1."+base64.StdEncoding.EncodeToString(sealed)).Error)
+		t.Cleanup(func() {
+			require.NoError(t, db.Model(&model.Option{}).Where("key = ?", stored.Key).Update("value", stored.Value).Error)
+		})
+		loaded, err := service.LoadMobileCloudMaterialConfiguration()
+		require.NoError(t, err)
+		assert.Equal(t, &legacyConfig, loaded)
+		prepared, _, _, err := service.PrepareMobileCloudVideoBody(t.Context(), 1, &otherChannel, body)
+		require.NoError(t, err)
+		assert.Equal(t, body, prepared)
+		t.Setenv("MOBILE_CLOUD_MATERIAL_MASTER_KEY", "invalid")
+		_, _, _, err = service.PrepareMobileCloudVideoBody(t.Context(), 1, &otherChannel, body)
+		assert.Error(t, err, "legacy configurations with unknown bindings must fail closed")
+	})
+	t.Run("encrypted binding rejects a changed channel header", func(t *testing.T) {
+		parts := strings.SplitN(stored.Value, ".", 3)
+		require.Len(t, parts, 3)
+		tampered := fmt.Sprintf("v2.%d.%s", otherChannel.Id, parts[2])
+		require.NoError(t, db.Model(&model.Option{}).Where("key = ?", stored.Key).Update("value", tampered).Error)
+		t.Cleanup(func() {
+			require.NoError(t, db.Model(&model.Option{}).Where("key = ?", stored.Key).Update("value", stored.Value).Error)
+		})
+		_, err := service.LoadMobileCloudMaterialConfiguration()
+		assert.Error(t, err)
+		_, _, _, err = service.PrepareMobileCloudVideoBody(t.Context(), 1, &otherChannel, body)
+		assert.Error(t, err)
+	})
+	for _, failure := range []string{"missing key", "corrupted ciphertext"} {
+		t.Run(failure, func(t *testing.T) {
+			if failure == "missing key" {
+				t.Setenv("MOBILE_CLOUD_MATERIAL_MASTER_KEY", "")
+				t.Setenv("MOBILE_CLOUD_MATERIAL_MASTER_KEY_FILE", filepath.Join(t.TempDir(), "missing.key"))
+			} else {
+				require.NoError(t, db.Model(&model.Option{}).Where("key = ?", stored.Key).Update("value", stored.Value[:len(stored.Value)-8]+"AAAAAAAA").Error)
+				t.Cleanup(func() {
+					require.NoError(t, db.Model(&model.Option{}).Where("key = ?", stored.Key).Update("value", stored.Value).Error)
+				})
+			}
+			prepared, issues, reservation, err := service.PrepareMobileCloudVideoBody(t.Context(), 1, &otherChannel, body)
+			require.NoError(t, err, "credential failures must not block an unrelated video channel")
+			assert.Equal(t, body, prepared)
+			assert.Empty(t, issues)
+			assert.Nil(t, reservation)
+			_, _, _, err = service.PrepareMobileCloudVideoBody(t.Context(), 1, &channel, body)
+			assert.Error(t, err, "the bound channel must never bypass the material gate")
+		})
+	}
+	t.Run("unknown channel binding blocks submission", func(t *testing.T) {
+		require.NoError(t, db.Model(&model.Option{}).Where("key = ?", stored.Key).Update("value", "corrupted-encrypted-config").Error)
+		t.Cleanup(func() {
+			require.NoError(t, db.Model(&model.Option{}).Where("key = ?", stored.Key).Update("value", stored.Value).Error)
+		})
+		_, _, _, err := service.PrepareMobileCloudVideoBody(t.Context(), 1, &otherChannel, body)
+		assert.Error(t, err, "an unknown binding must not be treated as an unrelated channel")
+	})
 	require.NoError(t, db.Where("key = ?", model.MobileCloudMaterialConfigOption).Delete(&model.Option{}).Error)
 	prepared, issues, reservation, err = service.PrepareMobileCloudVideoBody(t.Context(), 1, &channel, body)
 	require.NoError(t, err)
@@ -1529,6 +1553,7 @@ func TestMobileCloudVideoRejectsChangedDestination(t *testing.T) {
 func TestMobileCloudVideoSubmitMaterialGate(t *testing.T) {
 	db, users := setupAdminMaterialPostgres(t)
 	t.Setenv("MOBILE_CLOUD_MATERIAL_TEST_ENABLED", "true")
+	t.Setenv("MOBILE_CLOUD_MATERIAL_MASTER_KEY", "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=")
 	channel := model.Channel{Name: "Video material channel", Key: "unused-test-key", Status: 1}
 	require.NoError(t, db.Create(&channel).Error)
 	config := service.MobileCloudMaterialConfiguration{ChannelID: channel.Id, Endpoint: service.MobileCloudMaterialDefaultEndpoint, AccessKey: "test-access", SecretKey: "test-secret", PoolID: "test-pool"}
@@ -1888,6 +1913,7 @@ func TestDeferredVideoSubmissionReportsMaterialFailure(t *testing.T) {
 		users[i] = model.User{Username: fmt.Sprintf("async-material-%d", i), AffCode: fmt.Sprintf("async-material-%d", i), Status: common.UserStatusEnabled}
 		require.NoError(t, db.Create(&users[i]).Error)
 	}
+	t.Setenv("MOBILE_CLOUD_MATERIAL_MASTER_KEY", "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=")
 	videoCalls, videoStatus := 0, http.StatusOK
 	videoBody := ""
 	videoServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -2702,6 +2728,7 @@ func TestMobileCloudVideoUploadBeforeSubmit(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	t.Cleanup(func() { gin.SetMode(previousMode) })
 	t.Setenv("MOBILE_CLOUD_MATERIAL_TEST_ENABLED", "true")
+	t.Setenv("MOBILE_CLOUD_MATERIAL_MASTER_KEY", "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=")
 	var operations []string
 	var uploadedURLs []string
 	assetPolls := make(map[string]int)
@@ -2953,6 +2980,7 @@ func TestTopenRouterVideoUploadBeforeSubmit(t *testing.T) {
 	common.RetryTimes = 2
 	t.Cleanup(func() { gin.SetMode(previousMode); common.RetryTimes = previousRetries })
 	t.Setenv("MOBILE_CLOUD_MATERIAL_TEST_ENABLED", "true")
+	t.Setenv("MOBILE_CLOUD_MATERIAL_MASTER_KEY", "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=")
 	require.NoError(t, db.Where("key IN ?", []string{model.MobileCloudMaterialConfigOption, model.TopenRouterMaterialConfigOption}).Delete(&model.Option{}).Error)
 	operations := make(map[string]int)
 	var uploadedURLs []string
@@ -3331,6 +3359,7 @@ func TestTopenRouterVideoUploadBeforeSubmit(t *testing.T) {
 func TestTopenRouterVideoBodyChannelBinding(t *testing.T) {
 	db, users := setupAdminMaterialPostgres(t)
 	t.Setenv("MOBILE_CLOUD_MATERIAL_TEST_ENABLED", "true")
+	t.Setenv("MOBILE_CLOUD_MATERIAL_MASTER_KEY", "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=")
 	require.NoError(t, db.Where("key IN ?", []string{model.MobileCloudMaterialConfigOption, model.TopenRouterMaterialConfigOption}).Delete(&model.Option{}).Error)
 	channel := model.Channel{Name: "Bound video destination", Type: constant.ChannelTypeTaskPlugin, Key: "separate-video-key", BaseURL: common.GetPointer("https://video.invalid"), Status: common.ChannelStatusEnabled}
 	other := model.Channel{Name: "Unrelated video destination", Type: channel.Type, Key: channel.Key, BaseURL: channel.BaseURL, Status: common.ChannelStatusEnabled}
@@ -3349,11 +3378,9 @@ func TestTopenRouterVideoBodyChannelBinding(t *testing.T) {
 	require.Equal(t, service.MobileCloudVideoChannelFingerprint(&channel), loaded.ChannelFingerprint)
 	var stored model.Option
 	require.NoError(t, db.Where("key = ?", model.TopenRouterMaterialConfigOption).First(&stored).Error)
-	var persisted service.TopenRouterMaterialConfiguration
-	require.NoError(t, common.UnmarshalJsonStr(stored.Value, &persisted))
-	assert.Equal(t, channel.Id, persisted.ChannelID)
-	assert.Equal(t, loaded.ChannelFingerprint, persisted.ChannelFingerprint)
-	assert.Equal(t, config.Token, persisted.Token)
+	assert.True(t, strings.HasPrefix(stored.Value, fmt.Sprintf("v2.%d.", channel.Id)))
+	assert.NotContains(t, stored.Value, loaded.ChannelFingerprint)
+	assert.NotContains(t, stored.Value, config.Token)
 	var after model.Channel
 	require.NoError(t, db.First(&after, channel.Id).Error)
 	assert.Equal(t, before, after, "material configuration must not mutate the selected video channel")
@@ -3400,16 +3427,35 @@ func TestTopenRouterVideoBodyChannelBinding(t *testing.T) {
 		}
 	}
 	imageBody := map[string]any{"content": []any{map[string]any{"type": "image_url", "image_url": map[string]any{"url": publicMaterialURL}, "role": "reference_image"}}, "seed": 0, "watermark": false}
-	prepared, issues, reservation, err = service.PrepareTopenRouterVideoBody(t.Context(), users[1].Id, &other, imageBody)
-	require.NoError(t, err)
-	assert.Equal(t, imageBody, prepared)
-	assert.Empty(t, issues)
-	assert.Nil(t, reservation)
-	checkInactiveMaterialVideoConfig(t, db, stored, users[1].Id, &channel, &other, imageBody, service.PrepareTopenRouterVideoBody)
-	assert.Equal(t, publicMaterialURL, imageBody["content"].([]any)[0].(map[string]any)["image_url"].(map[string]any)["url"])
-	var queuedMaterials int64
-	require.NoError(t, db.Model(&model.Material{}).Where("user_id = ?", users[1].Id).Count(&queuedMaterials).Error)
-	assert.Zero(t, queuedMaterials, "unrelated channels and inactive or invalid bindings must not queue uploads")
+	for _, failure := range []string{"healthy", "corrupted ciphertext", "missing cipher"} {
+		t.Run("unrelated channel/"+failure, func(t *testing.T) {
+			if failure == "corrupted ciphertext" {
+				require.NoError(t, db.Model(&model.Option{}).Where("key = ?", stored.Key).Update("value", fmt.Sprintf("v2.%d.invalid", channel.Id)).Error)
+				t.Cleanup(func() {
+					require.NoError(t, db.Model(&model.Option{}).Where("key = ?", stored.Key).Update("value", stored.Value).Error)
+				})
+			}
+			if failure == "missing cipher" {
+				t.Setenv("MOBILE_CLOUD_MATERIAL_MASTER_KEY", "")
+				t.Setenv("MOBILE_CLOUD_MATERIAL_MASTER_KEY_FILE", filepath.Join(t.TempDir(), "missing.key"))
+			}
+			prepared, issues, reservation, err := service.PrepareTopenRouterVideoBody(t.Context(), users[1].Id, &other, imageBody)
+			require.NoError(t, err, "a known unrelated v2 binding must bypass decryption and preserve original URLs")
+			assert.Equal(t, imageBody, prepared)
+			assert.Equal(t, publicMaterialURL, imageBody["content"].([]any)[0].(map[string]any)["image_url"].(map[string]any)["url"])
+			assert.Empty(t, issues)
+			assert.Nil(t, reservation)
+			if failure != "healthy" {
+				prepared, _, reservation, err = service.PrepareTopenRouterVideoBody(t.Context(), users[1].Id, &channel, imageBody)
+				require.Error(t, err, "the bound channel must fail closed")
+				assert.Nil(t, prepared)
+				assert.Nil(t, reservation)
+			}
+			var count int64
+			require.NoError(t, db.Model(&model.Material{}).Where("user_id = ?", users[1].Id).Count(&count).Error)
+			assert.Zero(t, count, "unrelated channels and invalid bindings must not queue uploads")
+		})
+	}
 	t.Run("explicit rebinding isolates old resource mappings", func(t *testing.T) {
 		oldScope := service.TopenRouterMaterialScope(loaded)
 		require.NoError(t, db.Model(&channel).Update("key", "replacement-video-account").Error)
@@ -3420,7 +3466,7 @@ func TestTopenRouterVideoBodyChannelBinding(t *testing.T) {
 		assert.Equal(t, loaded.Token, rebound.Token)
 		assert.Equal(t, loaded.Endpoint, rebound.Endpoint)
 		assert.NotEqual(t, loaded.ChannelFingerprint, rebound.ChannelFingerprint)
-		assert.NotEqual(t, oldScope, service.TopenRouterMaterialScope(rebound), "scope must include the video-channel fingerprint")
+		assert.NotEqual(t, oldScope, service.TopenRouterMaterialScope(rebound), "scope must include the encrypted video-channel fingerprint")
 		prepared, issues, reservation, err := service.PrepareTopenRouterVideoBody(t.Context(), users[1].Id, &channel, textBody)
 		require.NoError(t, err)
 		assert.Equal(t, textBody, prepared)
@@ -3551,6 +3597,7 @@ func TestVideoMaterialChannelIsolation(t *testing.T) {
 func TestVideoMaterialSkipsUnconfiguredChannels(t *testing.T) {
 	db, users := setupAdminMaterialPostgres(t)
 	t.Setenv("MOBILE_CLOUD_MATERIAL_TEST_ENABLED", "true")
+	t.Setenv("MOBILE_CLOUD_MATERIAL_MASTER_KEY", "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=")
 	require.NoError(t, db.Where("key IN ?", []string{model.MobileCloudMaterialConfigOption, model.TopenRouterMaterialConfigOption}).Delete(&model.Option{}).Error)
 	channels := []model.Channel{
 		{Name: "mobile account", Key: "mobile-key", Status: 1},
@@ -3642,6 +3689,7 @@ func TestVideoMaterialBackgroundSyncStaysInSelectedChannel(t *testing.T) {
 func TestVideoMaterialBackgroundWorkerScopes(t *testing.T) {
 	db, users := setupAdminMaterialPostgres(t)
 	t.Setenv("MOBILE_CLOUD_MATERIAL_TEST_ENABLED", "")
+	t.Setenv("MOBILE_CLOUD_MATERIAL_MASTER_KEY", "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=")
 	require.NoError(t, db.Where("key IN ?", []string{model.MobileCloudMaterialConfigOption, model.TopenRouterMaterialConfigOption}).Delete(&model.Option{}).Error)
 	require.NoError(t, db.Model(&model.Material{}).Where("status IN ?", []string{"pending", "processing", "failed"}).Update("status", "ready").Error)
 	require.NoError(t, db.Model(&model.MaterialGroup{}).Where("status IN ?", []string{"pending", "processing", "failed"}).Update("status", "ready").Error)
@@ -4724,6 +4772,7 @@ func TestAIGCMaterialConfigurationFailure(t *testing.T) {
 	db, users := setupAdminMaterialPostgres(t)
 	require.NoError(t, model.MigrateMaterialPreparation(db))
 	t.Setenv("MOBILE_CLOUD_MATERIAL_TEST_ENABLED", "true")
+	t.Setenv("MOBILE_CLOUD_MATERIAL_MASTER_KEY", "")
 	require.NoError(t, db.Where("key IN ?", []string{model.MobileCloudMaterialConfigOption, model.TopenRouterMaterialConfigOption}).Delete(&model.Option{}).Error)
 	group := model.MaterialGroup{UserId: users[1].Id, Name: "Pending group without configuration"}
 	require.NoError(t, model.SaveMaterialGroup(&group))
@@ -5210,10 +5259,11 @@ func TestAIGCMaterialChannelSync(t *testing.T) {
 	})
 	t.Run("loader exposes only the explicitly configured enabled material channel", func(t *testing.T) {
 		t.Setenv("MOBILE_CLOUD_MATERIAL_TEST_ENABLED", "true")
+		t.Setenv("MOBILE_CLOUD_MATERIAL_MASTER_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
 		channel := model.Channel{Name: "Configured material adapter", Status: 1, Key: "not-a-material-credential"}
 		require.NoError(t, db.Create(&channel).Error)
 		config := service.MobileCloudMaterialConfiguration{ChannelID: channel.Id, Endpoint: service.MobileCloudMaterialDefaultEndpoint, AccessKey: "fake-access-key", SecretKey: "fake-secret-key", PoolID: "fake-pool"}
-		// Isolate material configurations within the rollback-only fixture transaction.
+		// Isolate encrypted configurations within the rollback-only fixture transaction.
 		require.NoError(t, db.Where("key IN ?", []string{model.MobileCloudMaterialConfigOption, model.TopenRouterMaterialConfigOption}).Delete(&model.Option{}).Error)
 		require.NoError(t, service.SaveMobileCloudMaterialConfiguration(config))
 		channels, err := service.LoadMaterialChannels()
