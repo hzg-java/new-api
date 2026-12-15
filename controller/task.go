@@ -728,6 +728,7 @@ func taskVideoRequestSnapshot(request any, action string) *dto.TaskVideoInfo {
 	if common.Unmarshal(encoded, &body) != nil {
 		return info
 	}
+	autoDuration, _ := body["auto_duration"].(bool)
 	// These are normalized provider containers (Ark metadata, Ali input and
 	// parameters, and Veo parameters), not arbitrary user-defined subtrees.
 	containers := []map[string]any{body}
@@ -739,7 +740,7 @@ func taskVideoRequestSnapshot(request any, action string) *dto.TaskVideoInfo {
 		}
 	}
 	for _, fields := range containers {
-		if info.DurationSeconds == nil {
+		if info.DurationSeconds == nil && !autoDuration {
 			for _, key := range []string{"seconds", "duration", "duration_seconds", "durationSeconds"} {
 				if value, exists := fields[key]; exists {
 					if n, ok := taskVideoDisplayNumber(value, relaycommon.MaxTaskDurationSeconds); ok {
@@ -910,10 +911,8 @@ func taskVideoLogInfo(task *model.Task) *dto.TaskVideoInfo {
 			if info.Resolution == "" {
 				info.Resolution = taskVideoDisplayResolution(response.Resolution)
 			}
-			if info.DurationSeconds == nil {
-				if n, ok := taskVideoDisplayNumber(response.Duration, relaycommon.MaxTaskDurationSeconds); ok {
-					info.DurationSeconds = &n
-				}
+			if n, ok := taskVideoDisplayNumber(response.Duration, relaycommon.MaxTaskDurationSeconds); ok {
+				info.DurationSeconds = &n
 			}
 			for _, key := range []string{"total_tokens", "completion_tokens"} {
 				value, ok := response.Usage[key].(float64)

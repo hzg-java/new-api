@@ -1791,6 +1791,7 @@ func TestTaskVideoRequestSnapshot(t *testing.T) {
 		{"native ali", "reference_to_video", `{"metadata":{"parameters":{"size":"1280*720","duration":"5"},"input":{"media":[{"type":"reference_video","url":"secret-canary"}]}}}`, `{"resolution":"1280x720","duration_seconds":5,"has_reference_video":true}`},
 		{"image is not video", "image_to_video", `{"seconds":0,"size":"720p","content":[{"type":"image_url","image_url":{"url":"secret-canary"}}]}`, `{"resolution":"720p","duration_seconds":0,"has_reference_video":false}`},
 		{"wrapped video urls", "text_to_video", `{"parameters":{"durationSeconds":4,"width":1920,"height":1080},"input":{"video_urls":["secret-canary"]}}`, `{"resolution":"1920x1080","duration_seconds":4,"has_reference_video":true}`},
+		{"automatic duration omits model maximum", "text_to_video", `{"duration":15,"auto_duration":true}`, `{}`},
 		{"invalid", "text_to_video", `{"seconds":-1,"resolution":"https://secret.invalid","reference_video":42}`, `{}`},
 		{"too large", "text_to_video", `{"duration":3601,"size":"999999x720"}`, `{}`},
 		{"unknown", "text_to_video", `{}`, `{}`},
@@ -1900,7 +1901,7 @@ func TestTaskSubmissionCapturesSafeVideoRequest(t *testing.T) {
 func TestCompletedVideoLogFallsBackToResultMetadata(t *testing.T) {
 	for _, tc := range []struct{ name, snapshot, data, want string }{
 		{"historical result", `{}`, `{"resolution":"480p","duration":5,"usage":{"total_tokens":48437},"content":{"video_url":"private-canary"}}`, `{"resolution":"480p","duration_seconds":5,"consumed_tokens":48437}`},
-		{"request takes precedence", `{"video_info":{"resolution":"720p","duration_seconds":0,"has_reference_video":false}}`, `{"resolution":"480p","duration":5,"usage":{"total_tokens":12}}`, `{"resolution":"720p","duration_seconds":0,"has_reference_video":false,"consumed_tokens":12}`},
+		{"result duration takes precedence", `{"video_info":{"resolution":"720p","duration_seconds":15,"has_reference_video":false}}`, `{"resolution":"480p","duration":5,"usage":{"total_tokens":12}}`, `{"resolution":"720p","duration_seconds":5,"has_reference_video":false,"consumed_tokens":12}`},
 		{"partial request", `{"video_info":{"has_reference_video":true}}`, `{"resolution":"480p","duration":5}`, `{"resolution":"480p","duration_seconds":5,"has_reference_video":true}`},
 		{"invalid result", `{}`, `{"resolution":"https://secret.invalid","duration":-1,"content":{"video_url":"private-canary"}}`, `{}`},
 	} {
