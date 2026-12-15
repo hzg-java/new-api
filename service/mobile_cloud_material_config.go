@@ -24,7 +24,7 @@ var (
 	ErrMobileCloudMaterialEncryption = errors.New("credential encryption is unavailable; check the backend key file or master key environment variable")
 	mobileCloudMaterialKeyMu         sync.Mutex
 	ErrMobileCloudMaterialConfig     = errors.New("mobile cloud material configuration could not be read or saved")
-	ErrMobileCloudMaterialInput      = errors.New("select an enabled channel and enter a valid HTTPS MaaS endpoint, AccessKey, SecretKey and Pool-Id; blank keys only preserve existing credentials")
+	ErrMobileCloudMaterialInput      = errors.New("select an enabled channel and enter a valid HTTP or HTTPS MaaS endpoint, AccessKey, SecretKey and Pool-Id; blank keys only preserve existing credentials")
 )
 
 type MobileCloudMaterialConfiguration struct {

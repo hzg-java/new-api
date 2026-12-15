@@ -509,8 +509,13 @@ func TestMobileCloudMaterialConfig(t *testing.T) {
 	assert.Equal(t, "test-access-123456", config.AccessKey)
 	assert.Equal(t, "test-secret-123456", config.SecretKey)
 	assert.Equal(t, "test-pool-2", config.PoolID)
+	const httpEndpoint = "http://gateway.example.test:8000/api/openapi-maas"
+	requestAdminMaterial(t, router, admin, http.MethodPut, path, `{"endpoint":"`+httpEndpoint+`","pool_id":"test-pool-2"}`, http.StatusOK, true)
+	config, err = service.LoadMobileCloudMaterialConfiguration()
+	require.NoError(t, err)
+	assert.Equal(t, httpEndpoint, config.Endpoint)
 	for _, invalid := range []string{
-		`{"endpoint":"http://localhost","pool_id":"test-pool"}`,
+		`{"endpoint":"ftp://localhost","pool_id":"test-pool"}`,
 		`{"endpoint":"` + endpoint + `","secret_key":"   ","pool_id":"test-pool"}`,
 		`{"endpoint":"` + endpoint + `","pool_id":"bad\r\nPool"}`,
 		`{"endpoint":"` + endpoint + `","access_key":"` + strings.Repeat("a", 1025) + `","pool_id":"test-pool"}`,

@@ -293,8 +293,8 @@ type MobileCloudVerificationSession struct {
 
 func NewMobileCloudMaterialClient(endpoint, accessKey, secretKey, poolID string) (*MobileCloudMaterialClient, error) {
 	base, err := url.Parse(endpoint)
-	if err != nil || base.Scheme != "https" || base.Hostname() == "" || base.User != nil || base.RawQuery != "" || base.ForceQuery || base.Fragment != "" || base.Opaque != "" {
-		return nil, errors.New("mobile cloud material endpoint must be an HTTPS URL without credentials, query or fragment")
+	if err != nil || (base.Scheme != "http" && base.Scheme != "https") || base.Hostname() == "" || base.User != nil || base.RawQuery != "" || base.ForceQuery || base.Fragment != "" || base.Opaque != "" {
+		return nil, errors.New("mobile cloud material endpoint must be an HTTP or HTTPS URL without credentials, query or fragment")
 	}
 	if strings.TrimSpace(accessKey) == "" || strings.TrimSpace(secretKey) == "" || strings.TrimSpace(poolID) == "" || strings.ContainsAny(poolID, "\r\n") {
 		return nil, errors.New("mobile cloud material credentials and pool are required")

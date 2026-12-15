@@ -28,35 +28,47 @@ import (
 )
 
 func TestMobileCloudMaterialSignedCreate(t *testing.T) {
-	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		assert.Equal(t, http.MethodPost, r.Method)
-		assert.Equal(t, "/api/openapi-maas/exp/aicc/v2/asset", r.URL.Path)
-		assert.Equal(t, "CIDC-CORE-00", r.Header.Get("Pool-Id"))
-		assert.Equal(t, "application/json", r.Header.Get("Content-Type"))
-		assert.Empty(t, r.Header.Get("Authorization"))
-		query := r.URL.Query()
-		assert.Len(t, query, 6)
-		assert.Equal(t, "test-ak", query.Get("AccessKey"))
-		assert.Equal(t, "HmacSHA256", query.Get("SignatureMethod"))
-		assert.Equal(t, "V2.0", query.Get("SignatureVersion"))
-		assert.Equal(t, "2026-11-01T10:30:00Z", query.Get("Timestamp"))
-		assert.Equal(t, "00112233445566778899aabbccddeeff", query.Get("SignatureNonce"))
-		assert.Equal(t, "150b823f1e63d01174326e0ac28444833ada325a6bcbebffe94338d7f7bb80c8", query.Get("Signature"))
-		var body map[string]any
-		if assert.NoError(t, common.DecodeJson(r.Body, &body)) {
-			assert.Equal(t, map[string]any{"groupId": "group-1", "assetName": "portrait", "assetUrl": "https://ecloud.10086.cn/input.png", "assetType": "Image"}, body)
-		}
-		_, _ = io.WriteString(w, `{"state":"OK","requestId":"req-1","body":"asset-1"}`)
-	}))
-	defer server.Close()
-	client, err := NewMobileCloudMaterialClient(server.URL+"/api/openapi-maas/", "test-ak", "test-sk", "CIDC-CORE-00")
-	require.NoError(t, err)
-	client.httpClient = server.Client()
-	client.now = func() time.Time { return time.Date(2026, 11, 1, 2, 30, 0, 0, time.UTC) }
-	client.nonce = func() string { return "00112233445566778899aabbccddeeff" }
-	id, err := client.CreateAsset(context.Background(), MobileCloudCreateAssetInput{GroupID: "group-1", Name: "portrait", URL: "https://ecloud.10086.cn/input.png", Type: "Image"})
-	require.NoError(t, err)
-	assert.Equal(t, "asset-1", id)
+	for _, scheme := range []string{"http", "https"} {
+		t.Run(scheme, func(t *testing.T) {
+			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, scheme == "https", r.TLS != nil)
+				assert.Equal(t, http.MethodPost, r.Method)
+				assert.Equal(t, "/api/openapi-maas/exp/aicc/v2/asset", r.URL.Path)
+				assert.Equal(t, "CIDC-CORE-00", r.Header.Get("Pool-Id"))
+				assert.Equal(t, "application/json", r.Header.Get("Content-Type"))
+				assert.Empty(t, r.Header.Get("Authorization"))
+				query := r.URL.Query()
+				assert.Len(t, query, 6)
+				assert.Equal(t, "test-ak", query.Get("AccessKey"))
+				assert.Equal(t, "HmacSHA256", query.Get("SignatureMethod"))
+				assert.Equal(t, "V2.0", query.Get("SignatureVersion"))
+				assert.Equal(t, "2026-11-01T10:30:00Z", query.Get("Timestamp"))
+				assert.Equal(t, "00112233445566778899aabbccddeeff", query.Get("SignatureNonce"))
+				assert.Equal(t, "150b823f1e63d01174326e0ac28444833ada325a6bcbebffe94338d7f7bb80c8", query.Get("Signature"))
+				var body map[string]any
+				if assert.NoError(t, common.DecodeJson(r.Body, &body)) {
+					assert.Equal(t, map[string]any{"groupId": "group-1", "assetName": "portrait", "assetUrl": "https://ecloud.10086.cn/input.png", "assetType": "Image"}, body)
+				}
+				_, _ = io.WriteString(w, `{"state":"OK","requestId":"req-1","body":"asset-1"}`)
+			}))
+			if scheme == "https" {
+				server.StartTLS()
+			} else {
+				server.Start()
+			}
+			defer server.Close()
+			client, err := NewMobileCloudMaterialClient(server.URL+"/api/openapi-maas/", "test-ak", "test-sk", "CIDC-CORE-00")
+			require.NoError(t, err)
+			if scheme == "https" {
+				client.httpClient.Transport.(*http.Transport).TLSClientConfig.RootCAs = server.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
+			}
+			client.now = func() time.Time { return time.Date(2026, 11, 1, 2, 30, 0, 0, time.UTC) }
+			client.nonce = func() string { return "00112233445566778899aabbccddeeff" }
+			id, err := client.CreateAsset(context.Background(), MobileCloudCreateAssetInput{GroupID: "group-1", Name: "portrait", URL: "https://ecloud.10086.cn/input.png", Type: "Image"})
+			require.NoError(t, err)
+			assert.Equal(t, "asset-1", id)
+		})
+	}
 }
 
 func TestMobileCloudMaterialOperations(t *testing.T) {
@@ -1015,7 +1027,7 @@ func TestMobileCloudMaterialValidation(t *testing.T) {
 		require.Error(t, err)
 		assert.NotContains(t, err.Error(), "test-sk")
 	}
-	for _, endpoint := range []string{"http://ecloud.10086.cn", "https://user:password@ecloud.10086.cn", "https://ecloud.10086.cn?token=private", "https://ecloud.10086.cn/#fragment", "https://ecloud.10086.cn?", "https://ecloud.10086.cn/api/openapi-maas/exp/aicc/v2/asset"} {
+	for _, endpoint := range []string{"ftp://ecloud.10086.cn", "http://user:password@ecloud.10086.cn", "https://user:password@ecloud.10086.cn", "https://ecloud.10086.cn?token=private", "https://ecloud.10086.cn/#fragment", "https://ecloud.10086.cn?", "https://ecloud.10086.cn/api/openapi-maas/exp/aicc/v2/asset"} {
 		_, err := NewMobileCloudMaterialClient(endpoint, "test-ak", "test-sk", "pool-1")
 		require.Error(t, err)
 		assert.NotContains(t, err.Error(), "password")
