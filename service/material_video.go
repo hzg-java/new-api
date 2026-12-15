@@ -280,32 +280,22 @@ func VideoMaterialIntegrationFingerprint(channelID int) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		if raw == "" {
+		if _, legacy := legacyMaterialConfigChannelID(raw); raw == "" || legacy {
 			continue
 		}
-		var boundID int
+		boundID := 0
 		var enabled *bool
 		if key == model.TopenRouterMaterialConfigOption {
-			boundID, _, err = topenRouterMaterialConfigBinding(raw)
-			if err == nil && (boundID == 0 || boundID == channelID) {
-				var config *TopenRouterMaterialConfiguration
-				config, err = decodeTopenRouterMaterialConfig(raw)
-				if err == nil {
-					boundID, enabled = config.ChannelID, config.Enabled
-				}
+			var config *TopenRouterMaterialConfiguration
+			config, err = decodeTopenRouterMaterialConfig(raw)
+			if err == nil {
+				boundID, enabled = config.ChannelID, config.Enabled
 			}
 		} else {
-			boundID, _, err = mobileCloudMaterialConfigBinding(raw)
-			if err == nil && (boundID == 0 || boundID == channelID) {
-				var config *MobileCloudMaterialConfiguration
-				aead, cipherErr := mobileCloudMaterialCipher(false)
-				err = cipherErr
-				if err == nil {
-					config, err = decodeMobileCloudMaterialConfig(raw, aead)
-				}
-				if err == nil {
-					boundID, enabled = config.ChannelID, config.Enabled
-				}
+			var config *MobileCloudMaterialConfiguration
+			config, err = decodeMobileCloudMaterialConfig(raw)
+			if err == nil {
+				boundID, enabled = config.ChannelID, config.Enabled
 			}
 		}
 		if err != nil {
@@ -336,19 +326,10 @@ func PrepareMobileCloudVideoBody(ctx context.Context, userID int, target *model.
 	if err != nil {
 		return nil, nil, nil, ErrMobileCloudMaterialConfig
 	}
-	channelID, _, err := mobileCloudMaterialConfigBinding(raw)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	// The channel binding is trusted database metadata written only by the dedicated configuration path.
-	if channelID > 0 && channelID != target.Id {
+	if _, legacy := legacyMaterialConfigChannelID(raw); legacy {
 		return body, nil, nil, nil
 	}
-	aead, err := mobileCloudMaterialCipher(false)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	config, err := decodeMobileCloudMaterialConfig(raw, aead)
+	config, err := decodeMobileCloudMaterialConfig(raw)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -384,20 +365,13 @@ func PrepareVideoMaterialRequest(ctx context.Context, userID int, target *model.
 	if err != nil {
 		return nil, nil, nil, ErrTopenRouterMaterialConfig
 	}
-	if raw != "" {
-		channelID, _, err := topenRouterMaterialConfigBinding(raw)
+	if _, legacy := legacyMaterialConfigChannelID(raw); raw != "" && !legacy {
+		config, err := decodeTopenRouterMaterialConfig(raw)
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		if channelID == 0 {
-			config, err := decodeTopenRouterMaterialConfig(raw)
-			if err != nil {
-				return nil, nil, nil, err
-			}
-			channelID = config.ChannelID
-		}
-		if channelID == target.Id {
-			return prepareTopenRouterVideoBody(ctx, userID, target, body, raw)
+		if config.ChannelID == target.Id {
+			return prepareTopenRouterVideoBody(ctx, userID, target, body, raw, config)
 		}
 	}
 	return PrepareMobileCloudVideoBody(ctx, userID, target, body)
@@ -411,21 +385,17 @@ func PrepareTopenRouterVideoBody(ctx context.Context, userID int, target *model.
 	if err != nil {
 		return nil, nil, nil, ErrTopenRouterMaterialConfig
 	}
-	return prepareTopenRouterVideoBody(ctx, userID, target, body, raw)
-}
-
-func prepareTopenRouterVideoBody(ctx context.Context, userID int, target *model.Channel, body any, raw string) (any, []MaterialPreparationIssue, *MaterialReservation, error) {
-	channelID, _, err := topenRouterMaterialConfigBinding(raw)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	if channelID > 0 && channelID != target.Id {
+	if _, legacy := legacyMaterialConfigChannelID(raw); legacy {
 		return body, nil, nil, nil
 	}
 	config, err := decodeTopenRouterMaterialConfig(raw)
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	return prepareTopenRouterVideoBody(ctx, userID, target, body, raw, config)
+}
+
+func prepareTopenRouterVideoBody(ctx context.Context, userID int, target *model.Channel, body any, raw string, config *TopenRouterMaterialConfiguration) (any, []MaterialPreparationIssue, *MaterialReservation, error) {
 	if config.ChannelID != target.Id || config.Enabled != nil && !*config.Enabled {
 		return body, nil, nil, nil
 	}

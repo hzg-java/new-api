@@ -1,13 +1,10 @@
 package service
 
 import (
-	"crypto/rand"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 	"unicode"
 
@@ -33,13 +30,14 @@ type TopenRouterMaterialConfiguration struct {
 }
 
 type TopenRouterMaterialConfigView struct {
-	Enabled         bool   `json:"enabled"`
-	Available       bool   `json:"available"`
-	Configured      bool   `json:"configured"`
-	Endpoint        string `json:"endpoint"`
-	TokenConfigured bool   `json:"token_configured"`
-	ChannelID       int    `json:"channel_id"`
-	ChannelName     string `json:"channel_name"`
+	Enabled                bool   `json:"enabled"`
+	Available              bool   `json:"available"`
+	Configured             bool   `json:"configured"`
+	CredentialsNeedReentry bool   `json:"credentials_need_reentry"`
+	Endpoint               string `json:"endpoint"`
+	TokenConfigured        bool   `json:"token_configured"`
+	ChannelID              int    `json:"channel_id"`
+	ChannelName            string `json:"channel_name"`
 }
 
 func decodeTopenRouterMaterialConfig(raw string) (*TopenRouterMaterialConfiguration, error) {
@@ -47,43 +45,10 @@ func decodeTopenRouterMaterialConfig(raw string) (*TopenRouterMaterialConfigurat
 	if raw == "" {
 		return config, nil
 	}
-	aead, err := mobileCloudMaterialCipher(false)
-	if err != nil {
-		return nil, err
-	}
-	channelID, encoded, err := topenRouterMaterialConfigBinding(raw)
-	if err != nil {
-		return nil, err
-	}
-	associatedData := model.TopenRouterMaterialConfigOption + ":v1"
-	if channelID > 0 {
-		associatedData = model.TopenRouterMaterialConfigOption + ":v2:" + strconv.Itoa(channelID)
-	}
-	sealed, err := base64.StdEncoding.Strict().DecodeString(encoded)
-	if err != nil || len(sealed) < aead.NonceSize()+aead.Overhead() {
-		return nil, ErrTopenRouterMaterialConfig
-	}
-	plain, err := aead.Open(nil, sealed[:aead.NonceSize()], sealed[aead.NonceSize():], []byte(associatedData))
-	if err != nil || common.Unmarshal(plain, config) != nil || channelID > 0 && config.ChannelID != channelID {
+	if common.UnmarshalJsonStr(raw, config) != nil || config.ChannelID <= 0 {
 		return nil, ErrTopenRouterMaterialConfig
 	}
 	return config, nil
-}
-
-func topenRouterMaterialConfigBinding(raw string) (int, string, error) {
-	if encoded, ok := strings.CutPrefix(raw, "v1."); ok && len(encoded) <= 32768 {
-		return 0, encoded, nil
-	}
-	value, ok := strings.CutPrefix(raw, "v2.")
-	if !ok {
-		return 0, "", ErrTopenRouterMaterialConfig
-	}
-	binding, encoded, ok := strings.Cut(value, ".")
-	channelID, err := strconv.Atoi(binding)
-	if !ok || err != nil || channelID <= 0 || strconv.Itoa(channelID) != binding || encoded == "" || len(encoded) > 32768 {
-		return 0, "", ErrTopenRouterMaterialConfig
-	}
-	return channelID, encoded, nil
 }
 
 func GetTopenRouterMaterialConfigView() (*TopenRouterMaterialConfigView, error) {
@@ -92,17 +57,24 @@ func GetTopenRouterMaterialConfigView() (*TopenRouterMaterialConfigView, error) 
 	if err != nil {
 		return nil, ErrTopenRouterMaterialConfig
 	}
-	config, err := decodeTopenRouterMaterialConfig(raw)
-	if err != nil {
-		return nil, ErrTopenRouterMaterialConfig
+	view.Available = true
+	id, legacy := legacyMaterialConfigChannelID(raw)
+	if legacy {
+		view.CredentialsNeedReentry = true
+		view.ChannelID = id
+	} else {
+		config, err := decodeTopenRouterMaterialConfig(raw)
+		if err != nil {
+			return nil, err
+		}
+		view.Configured = raw != ""
+		view.Enabled = config.Enabled == nil || *config.Enabled
+		view.ChannelID = config.ChannelID
+		view.Endpoint, view.TokenConfigured = config.Endpoint, config.Token != ""
 	}
-	view.Available, view.Configured = true, raw != ""
-	view.Enabled = config.Enabled == nil || *config.Enabled
-	view.Endpoint, view.TokenConfigured = config.Endpoint, config.Token != ""
-	view.ChannelID = config.ChannelID
-	if config.ChannelID > 0 {
+	if view.ChannelID > 0 {
 		var channel model.Channel
-		if err := model.DB.Select("id", "name").Where("id = ?", config.ChannelID).Find(&channel).Error; err != nil {
+		if err := model.DB.Select("id", "name").Where("id = ?", view.ChannelID).Find(&channel).Error; err != nil {
 			return nil, ErrTopenRouterMaterialConfig
 		}
 		view.ChannelName = channel.Name
@@ -112,9 +84,14 @@ func GetTopenRouterMaterialConfigView() (*TopenRouterMaterialConfigView, error) 
 
 func SaveTopenRouterMaterialConfiguration(input TopenRouterMaterialConfiguration) error {
 	err := model.UpdateMaterialIntegrationConfig(model.TopenRouterMaterialConfigOption, func(tx *gorm.DB, raw string) (string, error) {
-		current, err := decodeTopenRouterMaterialConfig(raw)
-		if err != nil {
-			return "", err
+		id, legacy := legacyMaterialConfigChannelID(raw)
+		current := &TopenRouterMaterialConfiguration{ChannelID: id}
+		if !legacy {
+			var err error
+			current, err = decodeTopenRouterMaterialConfig(raw)
+			if err != nil {
+				return "", err
+			}
 		}
 		if input.Enabled == nil {
 			input.Enabled = common.GetPointer(current.Enabled == nil || *current.Enabled)
@@ -148,32 +125,24 @@ func SaveTopenRouterMaterialConfiguration(input TopenRouterMaterialConfiguration
 		if err := tx.Select("value").Where("key = ?", model.MobileCloudMaterialConfigOption).Find(&mobileConfig).Error; err != nil {
 			return "", err
 		}
-		aead, err := mobileCloudMaterialCipher(raw == "" && mobileConfig.Value == "")
-		if err != nil {
-			return "", err
-		}
-		if mobileConfig.Value != "" {
-			mobile, err := decodeMobileCloudMaterialConfig(mobileConfig.Value, aead)
+		otherID, legacy := legacyMaterialConfigChannelID(mobileConfig.Value)
+		if !legacy {
+			other, err := decodeMobileCloudMaterialConfig(mobileConfig.Value)
 			if err != nil {
 				return "", err
 			}
-			if mobile.ChannelID == input.ChannelID {
-				return "", ErrTopenRouterMaterialInput
-			}
+			otherID = other.ChannelID
 		}
-		plain, err := common.Marshal(input)
+		if otherID == input.ChannelID {
+			return "", ErrTopenRouterMaterialInput
+		}
+		encoded, err := common.Marshal(input)
 		if err != nil {
-			return "", err
+			return "", ErrTopenRouterMaterialConfig
 		}
-		nonce := make([]byte, aead.NonceSize())
-		if _, err := rand.Read(nonce); err != nil {
-			return "", err
-		}
-		binding := strconv.Itoa(input.ChannelID)
-		sealed := aead.Seal(nonce, nonce, plain, []byte(model.TopenRouterMaterialConfigOption+":v2:"+binding))
-		return "v2." + binding + "." + base64.StdEncoding.EncodeToString(sealed), nil
+		return string(encoded), nil
 	})
-	if err != nil && !errors.Is(err, ErrTopenRouterMaterialInput) && !errors.Is(err, ErrMobileCloudMaterialEncryption) {
+	if err != nil && !errors.Is(err, ErrTopenRouterMaterialInput) {
 		return ErrTopenRouterMaterialConfig
 	}
 	return err

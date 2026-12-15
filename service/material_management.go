@@ -224,11 +224,7 @@ func TestMaterialIntegration(ctx context.Context, provider string, input Materia
 	var secrets []string
 	switch provider {
 	case "mobile-cloud":
-		aead, err := mobileCloudMaterialCipher(false)
-		if err != nil {
-			return nil, err
-		}
-		config, err := decodeMobileCloudMaterialConfig(option.Value, aead)
+		config, err := decodeMobileCloudMaterialConfig(option.Value)
 		if err != nil {
 			return nil, err
 		}
@@ -366,8 +362,8 @@ func LoadMaterialChannels() ([]MaterialChannel, error) {
 	if err != nil {
 		return nil, err
 	}
-	if raw != "" {
-		config, err := LoadMobileCloudMaterialConfiguration()
+	if _, legacy := legacyMaterialConfigChannelID(raw); raw != "" && !legacy {
+		config, err := decodeMobileCloudMaterialConfig(raw)
 		if err != nil {
 			unresolved = append(unresolved, ErrMobileCloudMaterialConfig)
 		} else {
@@ -384,8 +380,8 @@ func LoadMaterialChannels() ([]MaterialChannel, error) {
 	if err != nil {
 		return channels, err
 	}
-	if raw != "" {
-		config, err := LoadTopenRouterMaterialConfiguration()
+	if _, legacy := legacyMaterialConfigChannelID(raw); raw != "" && !legacy {
+		config, err := decodeTopenRouterMaterialConfig(raw)
 		if err != nil {
 			unresolved = append(unresolved, ErrTopenRouterMaterialConfig)
 		} else {
