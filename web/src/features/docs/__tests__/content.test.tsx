@@ -36,14 +36,16 @@ it('switches the active interface without stacking all six interfaces', async ()
   expect(screen.getByRole('heading', { level: 2 })).toHaveTextContent(
     '文本对话接口'
   )
-  await user.click(within(nav).getByRole('button', { name: /视频生成接口/ }))
-  expect(screen.getByRole('heading', { level: 2 })).toHaveTextContent(
-    '视频生成接口'
+  const create = within(nav).getByRole('button', { name: /创建任务/ })
+  await user.click(create)
+  const article = screen.getByRole('article')
+  expect(within(article).getByRole('heading', { level: 2 })).toHaveTextContent(
+    '创建任务'
   )
-  expect(screen.getByRole('article')).toHaveTextContent('本节尚未实测')
-  expect(
-    within(nav).getByRole('button', { name: /视频生成接口/ })
-  ).toHaveAttribute('aria-current', 'page')
+  expect(within(nav).getByText('火山引擎 Seedance')).toBeInTheDocument()
+  expect(within(article).getByText('火山引擎 Seedance')).toBeInTheDocument()
+  expect(article).toHaveTextContent('omni_reference_task_type')
+  expect(create).toHaveAttribute('aria-current', 'page')
   expect(
     screen.queryByRole('heading', { name: /文本对话接口/ })
   ).not.toBeInTheDocument()
@@ -52,16 +54,20 @@ it('switches the active interface without stacking all six interfaces', async ()
 it('mobile interface selection preserves download caveats and synchronizes navigation', async () => {
   const user = userEvent.setup()
   render(<DocsContent />)
+  const select = screen.getByRole('combobox', { name: 'Docs' })
   await user.selectOptions(
-    screen.getByRole('combobox', { name: 'Docs' }),
-    'api-section-6'
+    select,
+    within(select).getByRole('option', {
+      name: /火山引擎 Seedance.*视频下载说明/,
+    })
   )
   expect(screen.getByRole('article')).toHaveTextContent(
-    '没有 /content 代理下载端点'
+    '没有额外的 /content 视频下载路径'
   )
   expect(screen.getByRole('heading', { level: 2 })).toHaveTextContent(
     '视频下载说明'
   )
+  expect(window.location.hash).toBe('#api-section-6')
 })
 
 it('restores a linked interface and falls back for unknown hashes', () => {
@@ -94,7 +100,6 @@ it.each([
   ['api-section-1', 0.01234],
   ['api-section-2', 0.25],
   ['api-section-3', 0.18],
-  ['api-section-5', 1.25],
 ] as const)(
   'shows the billing field and numeric example in %s',
   (section, amount) => {
@@ -111,14 +116,34 @@ it.each([
   }
 )
 
-it('keeps asynchronous video submission examples unpriced', () => {
+it('keeps video submission examples on the platform endpoint', () => {
   window.history.replaceState(null, '', '/docs#api-section-4')
   render(<DocsContent />)
   const article = screen.getByRole('article')
-  const example = [...article.querySelectorAll('pre')].find((element) =>
-    element.textContent?.startsWith('{')
+  const examples = [...article.querySelectorAll('pre')].filter((element) =>
+    element.textContent?.startsWith('curl ')
   )
-  expect(JSON.parse(example?.textContent ?? '{}').usage).toBeUndefined()
+  expect(examples).toHaveLength(2)
+  for (const example of examples) {
+    expect(example.textContent).toContain(
+      'curl https://www.zongsiai.vip/v1/contents/generations/tasks'
+    )
+    expect(example.textContent).toContain('Bearer $OPENAI_API_KEY')
+    const body = /-d '([\s\S]+)'/.exec(example.textContent ?? '')?.[1]
+    expect(JSON.parse(body ?? '').usage).toBeUndefined()
+  }
+})
+
+it('shows final billing and a cURL query for the platform task ID', () => {
+  window.history.replaceState(null, '', '/docs#api-section-5')
+  render(<DocsContent />)
+  const article = screen.getByRole('article')
+  const row = within(article).getByRole('row', { name: /usage\.billing/ })
+  expect(row).toHaveTextContent('number')
+  expect(row).toHaveTextContent('人民币元（CNY）')
+  expect(article).toHaveTextContent(
+    'curl "https://www.zongsiai.vip/v1/contents/generations/tasks/$VIDEO_TASK_ID"'
+  )
 })
 
 it('keeps every documented JSON response parseable', () => {
