@@ -3,11 +3,15 @@ package controller
 import (
 	"bytes"
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/tls"
 	"encoding/base64"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -26,6 +30,7 @@ import (
 
 func TestTopenRouterMaterialConfiguration(t *testing.T) {
 	db, users := setupAdminMaterialPostgres(t)
+	t.Setenv("MOBILE_CLOUD_MATERIAL_MASTER_KEY", "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=")
 	const optionKey = "TopenRouterMaterialConfigSecret"
 	const endpoint = "https://tp-api.chinadatapay.com:8000"
 	const path = "/api/material/topenrouter/config"
@@ -59,9 +64,7 @@ func TestTopenRouterMaterialConfiguration(t *testing.T) {
 	assert.NotContains(t, string(response.Data), "test-topenrouter-secret")
 	var stored model.Option
 	require.NoError(t, db.Where("key = ?", optionKey).First(&stored).Error)
-	var persisted service.TopenRouterMaterialConfiguration
-	require.NoError(t, common.UnmarshalJsonStr(stored.Value, &persisted))
-	assert.Equal(t, "test-topenrouter-secret", persisted.Token)
+	assert.NotContains(t, stored.Value, "test-topenrouter-secret")
 	require.Equal(t, channel.Id, view.ChannelID)
 	var unchanged model.Channel
 	require.NoError(t, db.First(&unchanged, view.ChannelID).Error)
@@ -207,105 +210,39 @@ func TestTopenRouterMaterialConfiguration(t *testing.T) {
 	for _, brokenKey := range []string{model.MobileCloudMaterialConfigOption, optionKey} {
 		var original model.Option
 		require.NoError(t, db.Where("key = ?", brokenKey).First(&original).Error)
-		require.NoError(t, db.Model(&model.Option{}).Where("key = ?", brokenKey).Update("value", `{"token":"corrupted-config"`).Error)
+		require.NoError(t, db.Model(&model.Option{}).Where("key = ?", brokenKey).Update("value", "corrupted-encrypted-config").Error)
 		available, err := service.LoadMaterialChannels()
 		require.Error(t, err, "configuration damage must remain visible")
 		require.Len(t, available, 1, "the other supplier must remain available")
 		assert.NotNil(t, available[0].Client)
-		assert.NotContains(t, err.Error(), `{"token":"corrupted-config"`)
+		assert.NotContains(t, err.Error(), "corrupted-encrypted-config")
 		assert.NotContains(t, err.Error(), "test-topenrouter-secret")
 		require.NoError(t, db.Model(&model.Option{}).Where("key = ?", brokenKey).Update("value", original.Value).Error)
 	}
-}
-
-func TestLegacyMaterialConfigRequiresCredentialReentry(t *testing.T) {
-	db, users := setupAdminMaterialPostgres(t)
-	channels := []model.Channel{
-		{Name: "Legacy mobile material channel", Key: "legacy-mobile-video", Status: common.ChannelStatusEnabled},
-		{Name: "Legacy TopenRouter material channel", Key: "legacy-topenrouter-video", Status: common.ChannelStatusEnabled},
-	}
-	require.NoError(t, db.Create(&channels).Error)
-	mobileChannel, topenChannel := channels[0], channels[1]
-	ciphertext := base64.StdEncoding.EncodeToString(make([]byte, 32))
-	legacyMobile := fmt.Sprintf("v2.%d.%s", mobileChannel.Id, ciphertext)
-	legacyTopen := fmt.Sprintf("v2.%d.%s", topenChannel.Id, ciphertext)
-	require.NoError(t, db.Clauses(clause.OnConflict{UpdateAll: true}).Create(&[]model.Option{
-		{Key: model.MobileCloudMaterialConfigOption, Value: legacyMobile},
-		{Key: model.TopenRouterMaterialConfigOption, Value: legacyTopen},
-	}).Error)
-	router := newAdminMaterialRouter(t)
-	admin := &users[0]
-
-	const mobilePath = "/api/material/mobile-cloud/config"
-	const topenPath = "/api/material/topenrouter/config"
-	for _, tc := range []struct {
-		path, key, v2 string
-		id            int
-	}{
-		{mobilePath, model.MobileCloudMaterialConfigOption, legacyMobile, mobileChannel.Id},
-		{topenPath, model.TopenRouterMaterialConfigOption, legacyTopen, topenChannel.Id},
-	} {
-		for _, legacy := range []struct {
-			raw string
-			id  int
-		}{{"v1." + ciphertext, 0}, {tc.v2, tc.id}} {
-			require.NoError(t, db.Model(&model.Option{}).Where("key = ?", tc.key).Update("value", legacy.raw).Error)
-			response := requestAdminMaterial(t, router, admin, http.MethodGet, tc.path, "", http.StatusOK, true)
-			var view map[string]any
-			require.NoError(t, common.Unmarshal(response.Data, &view))
-			assert.Equal(t, false, view["configured"])
-			assert.Equal(t, false, view["enabled"])
-			assert.Equal(t, true, view["credentials_need_reentry"])
-			assert.EqualValues(t, legacy.id, view["channel_id"])
-			assert.NotContains(t, string(response.Data), ciphertext)
-		}
-	}
-	requestAdminMaterial(t, router, admin, http.MethodPut, topenPath, fmt.Sprintf(`{"channel_id":%d,"endpoint":%q,"token":"replacement-token"}`, mobileChannel.Id, service.TopenRouterMaterialDefaultEndpoint), http.StatusBadRequest, false)
-	mobileBody := `{"channel_id":%d,"endpoint":%q,"access_key":"replacement-ak","secret_key":"replacement-sk","pool_id":"replacement-pool"}`
-	requestAdminMaterial(t, router, admin, http.MethodPut, mobilePath, fmt.Sprintf(mobileBody, topenChannel.Id, service.MobileCloudMaterialDefaultEndpoint), http.StatusBadRequest, false)
-	requestAdminMaterial(t, router, admin, http.MethodPut, mobilePath, fmt.Sprintf(`{"channel_id":%d,"endpoint":%q,"access_key":"","secret_key":"","pool_id":"replacement-pool"}`, mobileChannel.Id, service.MobileCloudMaterialDefaultEndpoint), http.StatusBadRequest, false)
-	var stored model.Option
-	require.NoError(t, db.Where("key = ?", model.MobileCloudMaterialConfigOption).First(&stored).Error)
-	assert.Equal(t, legacyMobile, stored.Value, "an incomplete save must preserve the legacy ciphertext")
-	response := requestAdminMaterial(t, router, admin, http.MethodPut, mobilePath, fmt.Sprintf(mobileBody, mobileChannel.Id, service.MobileCloudMaterialDefaultEndpoint), http.StatusOK, true)
-	assert.NotContains(t, string(response.Data), "replacement-ak")
-	assert.NotContains(t, string(response.Data), "replacement-sk")
-	require.NoError(t, db.Where("key = ?", model.MobileCloudMaterialConfigOption).First(&stored).Error)
-	assert.NotContains(t, stored.Value, "v2.")
-	var mobilePlain service.MobileCloudMaterialConfiguration
-	require.NoError(t, common.Unmarshal([]byte(stored.Value), &mobilePlain))
-	assert.Equal(t, "replacement-ak", mobilePlain.AccessKey)
-	assert.Equal(t, "replacement-sk", mobilePlain.SecretKey)
-
-	active, err := service.LoadMaterialChannels()
-	require.NoError(t, err)
-	require.Len(t, active, 1)
-	assert.Equal(t, "mobile_cloud", active[0].Provider)
-	assert.Equal(t, mobileChannel.Id, active[0].ChannelID)
-	assert.NotNil(t, active[0].Client)
-	var topenStored model.Option
-	requestAdminMaterial(t, router, admin, http.MethodPut, topenPath, fmt.Sprintf(`{"channel_id":%d,"endpoint":%q,"token":""}`, topenChannel.Id, service.TopenRouterMaterialDefaultEndpoint), http.StatusBadRequest, false)
-	require.NoError(t, db.Where("key = ?", model.TopenRouterMaterialConfigOption).First(&topenStored).Error)
-	assert.Equal(t, legacyTopen, topenStored.Value, "an incomplete save must preserve the legacy ciphertext")
-	response = requestAdminMaterial(t, router, admin, http.MethodPut, topenPath, fmt.Sprintf(`{"channel_id":%d,"endpoint":%q,"token":"replacement-token"}`, topenChannel.Id, service.TopenRouterMaterialDefaultEndpoint), http.StatusOK, true)
-	assert.NotContains(t, string(response.Data), "replacement-token")
-	require.NoError(t, db.Where("key = ?", model.TopenRouterMaterialConfigOption).First(&topenStored).Error)
-	assert.NotContains(t, topenStored.Value, "v2.")
-	var topenPlain service.TopenRouterMaterialConfiguration
-	require.NoError(t, common.Unmarshal([]byte(topenStored.Value), &topenPlain))
-	assert.Equal(t, "replacement-token", topenPlain.Token)
-
-	require.NoError(t, db.Model(&model.Option{}).Where("key = ?", model.MobileCloudMaterialConfigOption).Update("value", "v1."+ciphertext).Error)
-	active, err = service.LoadMaterialChannels()
-	require.NoError(t, err)
-	require.Len(t, active, 1)
-	assert.Equal(t, "topenrouter", active[0].Provider)
-	assert.Equal(t, topenChannel.Id, active[0].ChannelID)
-	assert.NotNil(t, active[0].Client)
+	t.Setenv("MOBILE_CLOUD_MATERIAL_MASTER_KEY", "invalid")
+	requestAdminMaterial(t, router, admin, http.MethodPut, path, `{"endpoint":"`+endpoint+`","token":"test-token"}`, http.StatusServiceUnavailable, false)
+	t.Setenv("MOBILE_CLOUD_MATERIAL_MASTER_KEY", "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=")
+	t.Setenv("MOBILE_CLOUD_MATERIAL_MASTER_KEY", "")
+	missingKey := filepath.Join(t.TempDir(), "missing-material.key")
+	t.Setenv("MOBILE_CLOUD_MATERIAL_MASTER_KEY_FILE", missingKey)
+	require.NoError(t, db.Where("key = ?", optionKey).Delete(&model.Option{}).Error)
+	requestAdminMaterial(t, router, admin, http.MethodPut, path, fmt.Sprintf(`{"channel_id":%d,"endpoint":%q,"token":"test-token"}`, channel.Id, endpoint), http.StatusServiceUnavailable, false)
+	_, err = os.Stat(missingKey)
+	assert.ErrorIs(t, err, os.ErrNotExist, "missing encryption keys must not be regenerated while another supplier has encrypted credentials")
+	require.NoError(t, db.Create(&stored).Error)
+	require.NoError(t, db.Where("key = ?", model.MobileCloudMaterialConfigOption).Delete(&model.Option{}).Error)
+	err = service.SaveMobileCloudMaterialConfiguration(service.MobileCloudMaterialConfiguration{
+		ChannelID: mobileChannel.Id, Endpoint: service.MobileCloudMaterialDefaultEndpoint,
+		AccessKey: "test-coexistence-ak", SecretKey: "test-coexistence-sk", PoolID: "test-coexistence-pool",
+	})
+	assert.ErrorIs(t, err, service.ErrMobileCloudMaterialEncryption)
+	_, err = os.Stat(missingKey)
+	assert.ErrorIs(t, err, os.ErrNotExist)
 }
 
 func TestMaterialIntegrationWithoutTestEnvironment(t *testing.T) {
 	db, users := setupAdminMaterialPostgres(t)
+	t.Setenv("MOBILE_CLOUD_MATERIAL_MASTER_KEY", "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=")
 	router := newAdminMaterialRouter(t)
 	for _, enabled := range []string{"", "false"} {
 		for _, provider := range []string{"mobile-cloud", "topenrouter"} {
@@ -338,22 +275,7 @@ func TestMaterialIntegrationWithoutTestEnvironment(t *testing.T) {
 				assert.NotContains(t, string(response.Data), "config-secret")
 				var stored model.Option
 				require.NoError(t, db.Where("key = ?", optionKey).First(&stored).Error)
-				var saved map[string]any
-				require.NoError(t, common.UnmarshalJsonStr(stored.Value, &saved))
-				for _, field := range []string{"access_key", "secret_key", "token"} {
-					if value, ok := input[field]; ok {
-						assert.Equal(t, value, saved[field])
-						assert.NotContains(t, string(response.Data), value)
-					}
-				}
-				response = requestAdminMaterial(t, router, &users[0], http.MethodGet, path, "", http.StatusOK, true)
-
-				var masked map[string]any
-				require.NoError(t, common.Unmarshal(response.Data, &masked))
-				for _, field := range []string{"access_key", "secret_key", "token", "encryption_ready", "channel_fingerprint"} {
-					assert.NotContains(t, masked, field)
-				}
-
+				assert.NotContains(t, stored.Value, "config-secret")
 				require.Error(t, model.UpdateOption(optionKey, "plaintext"))
 				require.Error(t, model.UpdateOptionsBulk(map[string]string{optionKey: "plaintext"}))
 				channels, err := service.LoadMaterialChannels()
@@ -374,6 +296,8 @@ func TestMaterialIntegrationWithoutTestEnvironment(t *testing.T) {
 func TestMaterialIntegrationEnablement(t *testing.T) {
 	db, users := setupAdminMaterialPostgres(t)
 	t.Setenv("MOBILE_CLOUD_MATERIAL_TEST_ENABLED", "")
+	const masterKey = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
+	t.Setenv("MOBILE_CLOUD_MATERIAL_MASTER_KEY", masterKey)
 	router := newAdminMaterialRouter(t)
 	for _, provider := range []string{"mobile-cloud", "topenrouter"} {
 		t.Run(provider, func(t *testing.T) {
@@ -439,22 +363,31 @@ func TestMaterialIntegrationEnablement(t *testing.T) {
 			assert.NotEmpty(t, issues, "re-enabling restores material validation")
 			var stored model.Option
 			require.NoError(t, db.Where("key = ?", optionKey).First(&stored).Error)
-			var saved map[string]any
-			require.NoError(t, common.UnmarshalJsonStr(stored.Value, &saved))
-			if provider == "topenrouter" {
-				assert.Equal(t, "toggle-token", saved["token"])
-			} else {
-				assert.Equal(t, "toggle-ak", saved["access_key"])
-				assert.Equal(t, "toggle-sk", saved["secret_key"])
-			}
-			delete(saved, "enabled")
-			plain, err := common.Marshal(saved)
+			assert.NotContains(t, stored.Value, "toggle-")
+			key, err := base64.StdEncoding.DecodeString(masterKey)
 			require.NoError(t, err)
-			require.NoError(t, db.Model(&model.Option{}).Where("key = ?", optionKey).Update("value", string(plain)).Error)
-			view = nil
+			block, err := aes.NewCipher(key)
+			require.NoError(t, err)
+			aead, err := cipher.NewGCM(block)
+			require.NoError(t, err)
+			parts := strings.SplitN(stored.Value, ".", 3)
+			require.Len(t, parts, 3)
+			sealed, err := base64.StdEncoding.DecodeString(parts[2])
+			require.NoError(t, err)
+			associatedData := optionKey + ":v2:" + parts[1]
+			plain, err := aead.Open(nil, sealed[:aead.NonceSize()], sealed[aead.NonceSize():], []byte(associatedData))
+			require.NoError(t, err)
+			var legacy map[string]any
+			require.NoError(t, common.Unmarshal(plain, &legacy))
+			delete(legacy, "enabled")
+			plain, err = common.Marshal(legacy)
+			require.NoError(t, err)
+			nonce := make([]byte, aead.NonceSize())
+			sealed = aead.Seal(nonce, nonce, plain, []byte(associatedData))
+			require.NoError(t, db.Model(&model.Option{}).Where("key = ?", optionKey).Update("value", "v2."+parts[1]+"."+base64.StdEncoding.EncodeToString(sealed)).Error)
 			response = requestAdminMaterial(t, router, &users[0], http.MethodGet, path, "", http.StatusOK, true)
 			require.NoError(t, common.Unmarshal(response.Data, &view))
-			assert.Equal(t, true, view["enabled"], "JSON configurations without enabled default to enabled")
+			assert.Equal(t, true, view["enabled"], "legacy encrypted configurations default to enabled")
 		})
 	}
 }
@@ -499,6 +432,8 @@ func TestMaterialIntegrationConfigurationSerializesSuppliers(t *testing.T) {
 
 func TestMobileCloudMaterialConfig(t *testing.T) {
 	db, users := setupAdminMaterialPostgres(t)
+	t.Setenv("MOBILE_CLOUD_MATERIAL_MASTER_KEY", "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=")
+	t.Setenv("MOBILE_CLOUD_MATERIAL_MASTER_KEY_FILE", filepath.Join(t.TempDir(), "material.key"))
 	const key = "MobileCloudMaterialConfigSecret"
 	const endpoint = "https://ecloud.10086.cn/api/openapi-maas"
 	require.NoError(t, db.Where("key IN ?", []string{key, model.TopenRouterMaterialConfigOption}).Delete(&model.Option{}).Error)
@@ -512,6 +447,7 @@ func TestMobileCloudMaterialConfig(t *testing.T) {
 	var view struct {
 		Available           bool   `json:"available"`
 		Configured          bool   `json:"configured"`
+		EncryptionReady     bool   `json:"encryption_ready"`
 		Endpoint            string `json:"endpoint"`
 		AccessKeyMasked     string `json:"access_key_masked"`
 		SecretKeyConfigured bool   `json:"secret_key_configured"`
@@ -519,7 +455,7 @@ func TestMobileCloudMaterialConfig(t *testing.T) {
 	}
 	require.NoError(t, common.Unmarshal(response.Data, &view))
 	assert.True(t, view.Available)
-	assert.NotContains(t, string(response.Data), `"encryption_ready"`)
+	assert.True(t, view.EncryptionReady)
 	assert.False(t, view.Configured)
 	assert.Equal(t, endpoint, view.Endpoint)
 	channel := model.Channel{Name: "Material test channel", Key: "unused-test-key", Status: 1}
@@ -552,11 +488,9 @@ func TestMobileCloudMaterialConfig(t *testing.T) {
 	assert.NotEmpty(t, view.AccessKeyMasked)
 	var stored model.Option
 	require.NoError(t, db.Where("key = ?", key).First(&stored).Error)
-	var persisted service.MobileCloudMaterialConfiguration
-	require.NoError(t, common.UnmarshalJsonStr(stored.Value, &persisted))
-	assert.Equal(t, "test-access-123456", persisted.AccessKey)
-	assert.Equal(t, "test-secret-123456", persisted.SecretKey)
-	assert.Equal(t, "test-pool", persisted.PoolID)
+	assert.NotContains(t, stored.Value, "test-access-123456")
+	assert.NotContains(t, stored.Value, "test-secret-123456")
+	assert.NotContains(t, stored.Value, "test-pool")
 	config, err := service.LoadMobileCloudMaterialConfiguration()
 	require.NoError(t, err)
 	assert.Equal(t, "test-access-123456", config.AccessKey)
@@ -594,7 +528,14 @@ func TestMobileCloudMaterialConfig(t *testing.T) {
 	var replaced model.Option
 	require.NoError(t, db.Where("key = ?", key).First(&replaced).Error)
 	assert.NotEqual(t, stored.Value, replaced.Value)
-	require.NoError(t, db.Model(&model.Option{}).Where("key = ?", key).Update("value", `{"access_key":`).Error)
+	t.Setenv("MOBILE_CLOUD_MATERIAL_MASTER_KEY", "")
+	requestAdminMaterial(t, router, admin, http.MethodPut, path, body, http.StatusServiceUnavailable, false)
+	t.Setenv("MOBILE_CLOUD_MATERIAL_MASTER_KEY", "invalid")
+	requestAdminMaterial(t, router, admin, http.MethodPut, path, body, http.StatusServiceUnavailable, false)
+	t.Setenv("MOBILE_CLOUD_MATERIAL_MASTER_KEY", "YWJjZGVmMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODk=")
+	requestAdminMaterial(t, router, admin, http.MethodGet, path, "", http.StatusServiceUnavailable, false)
+	t.Setenv("MOBILE_CLOUD_MATERIAL_MASTER_KEY", "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=")
+	require.NoError(t, db.Model(&model.Option{}).Where("key = ?", key).Update("value", replaced.Value[:len(replaced.Value)-8]+"AAAAAAAA").Error)
 	requestAdminMaterial(t, router, admin, http.MethodGet, path, "", http.StatusServiceUnavailable, false)
 	require.NoError(t, db.Model(&model.Option{}).Where("key = ?", key).Update("value", replaced.Value).Error)
 
@@ -617,6 +558,7 @@ func TestMaterialIntegrationQueryTests(t *testing.T) {
 		common.LogWriterMu.Unlock()
 	})
 	db, users := setupAdminMaterialPostgres(t)
+	t.Setenv("MOBILE_CLOUD_MATERIAL_MASTER_KEY", "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=")
 	require.NoError(t, db.Where("key IN ?", []string{model.MobileCloudMaterialConfigOption, model.TopenRouterMaterialConfigOption}).Delete(&model.Option{}).Error)
 	mode, calls := "success", 0
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -774,14 +716,10 @@ func TestMaterialIntegrationQueryTests(t *testing.T) {
 		assert.Nil(t, result)
 		assert.Equal(t, previousCalls, calls, "canceled tests must not reach the upstream")
 	}
-	require.NoError(t, db.Model(&model.Option{}).Where("key = ?", model.MobileCloudMaterialConfigOption).Update("value", `{"channel_id":`).Error)
+	t.Setenv("MOBILE_CLOUD_MATERIAL_MASTER_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
 	requestAdminMaterial(t, router, &users[0], http.MethodPost, "/api/material/mobile-cloud/test", `{"operation":"list_groups","parameters":{"pageNo":1,"pageSize":1}}`, http.StatusServiceUnavailable, false)
 	assert.Equal(t, previousCalls, calls)
-	for _, option := range before {
-		if option.Key == model.MobileCloudMaterialConfigOption {
-			require.NoError(t, db.Model(&model.Option{}).Where("key = ?", option.Key).Update("value", option.Value).Error)
-		}
-	}
+	t.Setenv("MOBILE_CLOUD_MATERIAL_MASTER_KEY", "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=")
 	require.NoError(t, db.Model(&channels[0]).Update("key", "changed-video-key").Error)
 	requestAdminMaterial(t, router, &users[0], http.MethodPost, "/api/material/mobile-cloud/test", `{"operation":"list_groups","parameters":{"pageNo":1,"pageSize":1}}`, http.StatusServiceUnavailable, false)
 	assert.Equal(t, previousCalls, calls)
@@ -792,6 +730,7 @@ func TestMaterialIntegrationQueryTests(t *testing.T) {
 
 func TestMaterialIntegrationManualOperations(t *testing.T) {
 	db, users := setupAdminMaterialPostgres(t)
+	t.Setenv("MOBILE_CLOUD_MATERIAL_MASTER_KEY", "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=")
 	require.NoError(t, db.Where("key IN ?", []string{model.MobileCloudMaterialConfigOption, model.TopenRouterMaterialConfigOption}).Delete(&model.Option{}).Error)
 	var requests []string
 	mode := "success"
@@ -960,21 +899,80 @@ func TestMaterialIntegrationManualOperations(t *testing.T) {
 	assert.Len(t, requests, count+1, "unknown writes must never be replayed")
 }
 
-func TestMaterialConfigRejectsMalformedStorage(t *testing.T) {
+func TestMobileCloudMaterialConfigAutomaticEncryption(t *testing.T) {
 	db, users := setupAdminMaterialPostgres(t)
+	t.Setenv("MOBILE_CLOUD_MATERIAL_TEST_ENABLED", "")
+	t.Setenv("MOBILE_CLOUD_MATERIAL_MASTER_KEY", "")
+	keyPath := filepath.Join(t.TempDir(), "keys", "material.key")
+	t.Setenv("MOBILE_CLOUD_MATERIAL_MASTER_KEY_FILE", keyPath)
+	require.NoError(t, db.Where("key IN ?", []string{model.MobileCloudMaterialConfigOption, model.TopenRouterMaterialConfigOption}).Delete(&model.Option{}).Error)
 	router := newAdminMaterialRouter(t)
-	ciphertext := base64.StdEncoding.EncodeToString(make([]byte, 32))
-	for _, tc := range []struct{ provider, key string }{{"mobile-cloud", model.MobileCloudMaterialConfigOption}, {"topenrouter", model.TopenRouterMaterialConfigOption}} {
-		t.Run(tc.provider, func(t *testing.T) {
-			require.NoError(t, db.Where("key IN ?", []string{model.MobileCloudMaterialConfigOption, model.TopenRouterMaterialConfigOption}).Delete(&model.Option{}).Error)
-			path := "/api/material/" + tc.provider + "/config"
-			for _, raw := range []string{`{"channel_id":`, "v1.!", "v1.AQ==", "v1.1." + ciphertext, "v2.0." + ciphertext, "v2.-1." + ciphertext, "v2.bad." + ciphertext, "v2.1.", "v2.1.AQ==", "v2.1.!", "v2.1." + ciphertext + ".extra"} {
-				require.NoError(t, db.Clauses(clause.OnConflict{UpdateAll: true}).Create(&model.Option{Key: tc.key, Value: raw}).Error)
-				requestAdminMaterial(t, router, &users[0], http.MethodGet, path, "", http.StatusServiceUnavailable, false)
-				active, err := service.LoadMaterialChannels()
-				require.Error(t, err, "%s", raw)
-				assert.Empty(t, active)
-			}
-		})
-	}
+	const path = "/api/material/mobile-cloud/config"
+	channel := model.Channel{Name: "Automatic material test channel", Key: "unused-test-key", Status: 1}
+	require.NoError(t, db.Create(&channel).Error)
+	body := fmt.Sprintf(`{"channel_id":%d,"endpoint":"https://ecloud.10086.cn/api/openapi-maas","access_key":"test-automatic-ak","secret_key":"test-automatic-sk","pool_id":"test-pool"}`, channel.Id)
+	admin := &users[0]
+	response := requestAdminMaterial(t, router, admin, http.MethodGet, path, "", http.StatusOK, true)
+	var view service.MobileCloudMaterialConfigView
+	require.NoError(t, common.Unmarshal(response.Data, &view))
+	assert.True(t, view.Available)
+	assert.False(t, view.Configured)
+	_, err := os.Stat(keyPath)
+	require.ErrorIs(t, err, os.ErrNotExist)
+	requestAdminMaterial(t, router, &users[1], http.MethodPut, path, body, http.StatusForbidden, false)
+	response = requestAdminMaterial(t, router, admin, http.MethodPut, path, body, http.StatusOK, true)
+	require.NoError(t, common.Unmarshal(response.Data, &view))
+	assert.True(t, view.EncryptionReady)
+	assert.True(t, view.Configured)
+	key, err := os.ReadFile(keyPath)
+	require.NoError(t, err)
+	require.Len(t, key, 44)
+	assert.NotContains(t, string(response.Data), string(key))
+	assert.NotContains(t, string(response.Data), "test-automatic-sk")
+	config, err := service.LoadMobileCloudMaterialConfiguration()
+	require.NoError(t, err)
+	assert.Equal(t, "test-automatic-ak", config.AccessKey)
+	assert.Equal(t, "test-automatic-sk", config.SecretKey)
+	requestAdminMaterial(t, router, admin, http.MethodPut, path, `{"endpoint":"https://ecloud.10086.cn/api/openapi-maas","pool_id":"updated-pool"}`, http.StatusOK, true)
+	persistedKey, err := os.ReadFile(keyPath)
+	require.NoError(t, err)
+	assert.Equal(t, key, persistedKey)
+	config, err = service.LoadMobileCloudMaterialConfiguration()
+	require.NoError(t, err)
+	assert.Equal(t, "test-automatic-sk", config.SecretKey)
+	assert.Equal(t, "updated-pool", config.PoolID)
+	t.Setenv("MOBILE_CLOUD_MATERIAL_MASTER_KEY", "invalid")
+	requestAdminMaterial(t, router, admin, http.MethodPut, path, body, http.StatusServiceUnavailable, false)
+	t.Setenv("MOBILE_CLOUD_MATERIAL_MASTER_KEY", "")
+	require.NoError(t, os.WriteFile(keyPath, []byte("invalid"), 0600))
+	requestAdminMaterial(t, router, admin, http.MethodPut, path, body, http.StatusServiceUnavailable, false)
+	persistedKey, err = os.ReadFile(keyPath)
+	require.NoError(t, err)
+	assert.Equal(t, "invalid", string(persistedKey))
+	require.NoError(t, os.Remove(keyPath))
+	requestAdminMaterial(t, router, admin, http.MethodPut, path, body, http.StatusServiceUnavailable, false)
+	_, err = os.Stat(keyPath)
+	assert.ErrorIs(t, err, os.ErrNotExist)
+
+	t.Run("default key survives with application data", func(t *testing.T) {
+		workDir := t.TempDir()
+		t.Chdir(workDir)
+		t.Setenv("MOBILE_CLOUD_MATERIAL_TEST_ENABLED", "true")
+		t.Setenv("MOBILE_CLOUD_MATERIAL_MASTER_KEY_FILE", "")
+		t.Setenv("APPDATA", filepath.Join(workDir, "config"))
+		t.Setenv("XDG_CONFIG_HOME", filepath.Join(workDir, "config"))
+		require.NoError(t, db.Where("key = ?", model.MobileCloudMaterialConfigOption).Delete(&model.Option{}).Error)
+		requestAdminMaterial(t, router, admin, http.MethodPut, path, body, http.StatusOK, true)
+		defaultKeyPath := filepath.Join(workDir, "data", "mobile-cloud-material.key")
+		key, err := os.ReadFile(defaultKeyPath)
+		require.NoError(t, err)
+		require.Len(t, key, 44)
+		config, err := service.LoadMobileCloudMaterialConfiguration()
+		require.NoError(t, err)
+		assert.Equal(t, "test-automatic-sk", config.SecretKey)
+		requestAdminMaterial(t, router, admin, http.MethodPut, path, `{"endpoint":"https://ecloud.10086.cn/api/openapi-maas","pool_id":"restored-pool"}`, http.StatusOK, true)
+		persistedKey, err := os.ReadFile(defaultKeyPath)
+		require.NoError(t, err)
+		assert.Equal(t, key, persistedKey)
+	})
 }

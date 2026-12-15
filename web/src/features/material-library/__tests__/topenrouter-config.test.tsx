@@ -33,7 +33,6 @@ const initialConfig = {
   configured: false,
   endpoint: defaultEndpoint,
   token_configured: false,
-  credentials_need_reentry: false,
   channel_id: 0,
   channel_name: '',
 }
@@ -76,7 +75,7 @@ beforeEach(() => {
             available: true,
             enabled: true,
             configured: false,
-            credentials_need_reentry: false,
+            encryption_ready: true,
             endpoint: 'https://mobile.example.test',
             access_key_masked: '',
             secret_key_configured: false,
@@ -104,53 +103,6 @@ afterEach(() => {
 })
 
 describe('TopenRouter configuration', () => {
-  it('requires a new token for legacy credentials before enabling execution', async () => {
-    vi.mocked(api.get).mockResolvedValue({
-      data: {
-        success: true,
-        data: {
-          ...initialConfig,
-          credentials_need_reentry: true,
-          enabled: false,
-          channel_id: 42,
-        },
-      },
-    })
-    const user = userEvent.setup()
-    await openSettings(user)
-    const token = await screen.findByLabelText('Token')
-    expect(
-      screen.getByText(/Re-enter all credentials/).closest('[role="alert"]')
-    ).toBeVisible()
-    expect(screen.getByText(/stored unencrypted/)).toBeVisible()
-    expect(screen.getByLabelText('Channel ID')).toHaveValue(42)
-    expect(screen.getByRole('switch')).not.toBeChecked()
-    const save = screen.getByRole('button', { name: 'Save configuration' })
-    await user.click(save)
-    expect(token).toHaveAttribute('aria-invalid', 'true')
-    expect(api.put).not.toHaveBeenCalled()
-    await user.type(token, 'test-token')
-    expect(screen.getByRole('button', { name: 'Execute' })).toBeDisabled()
-    vi.mocked(api.get).mockResolvedValue({
-      data: { success: true, data: savedConfig },
-    })
-    await user.click(save)
-    await waitFor(() =>
-      expect(screen.getByRole('button', { name: 'Execute' })).toBeEnabled()
-    )
-    expect(
-      screen.queryByText(/Re-enter all credentials/)
-    ).not.toBeInTheDocument()
-    expect(api.put).toHaveBeenCalledWith(
-      configPath,
-      expect.objectContaining({
-        channel_id: 42,
-        enabled: false,
-        token: 'test-token',
-      })
-    )
-  })
-
   it('executes a manual query with saved configuration and preserves an unsaved token', async () => {
     vi.mocked(api.get).mockResolvedValue({
       data: { success: true, data: savedConfig },
@@ -309,12 +261,7 @@ describe('TopenRouter configuration', () => {
     }
   )
 
-  it.each([
-    { credentials_need_reentry: true },
-    { configured: false },
-    { available: false },
-    { channel_id: 0 },
-  ])(
+  it.each([{ configured: false }, { available: false }, { channel_id: 0 }])(
     'disables tests for unusable TopenRouter configuration %j',
     async (state) => {
       vi.mocked(api.get).mockResolvedValue({

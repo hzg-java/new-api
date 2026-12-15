@@ -194,7 +194,7 @@ export type MobileCloudConfig = {
   available: boolean
   enabled: boolean
   configured: boolean
-  credentials_need_reentry: boolean
+  encryption_ready: boolean
   endpoint: string
   access_key_masked: string
   secret_key_configured: boolean
@@ -213,7 +213,6 @@ export type TopenRouterConfig = {
   available: boolean
   enabled: boolean
   configured: boolean
-  credentials_need_reentry: boolean
   endpoint: string
   token_configured: boolean
   channel_id: number
