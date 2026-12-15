@@ -43,6 +43,7 @@ import {
   topenRouterConfigSchema,
   type TopenRouterConfigFormValues,
 } from './lib/topenrouter-config-schema'
+import { MaterialCredentialNotice } from './material-credential-notice'
 import { MaterialIntegrationTest } from './material-integration-test'
 import type { TopenRouterConfig } from './types'
 
@@ -93,8 +94,11 @@ function TopenRouterConfigForm(props: {
     () => ({ saved: props.config, draftRevision }),
     [props.config, draftRevision]
   )
+  const credentials = props.config.credentials_need_reentry
+    ? { token_configured: false }
+    : props.config
   const form = useForm<TopenRouterConfigFormValues>({
-    resolver: zodResolver(topenRouterConfigSchema(props.config)),
+    resolver: zodResolver(topenRouterConfigSchema(credentials)),
     defaultValues: {
       enabled: props.config.enabled,
       channel_id: props.config.channel_id,
@@ -129,7 +133,7 @@ function TopenRouterConfigForm(props: {
       try {
         return requireServerSuccess(
           await saveTopenRouterConfig(
-            topenRouterConfigSchema(props.config).parse(form.getValues())
+            topenRouterConfigSchema(credentials).parse(form.getValues())
           )
         ).data
       } catch (error) {
@@ -184,9 +188,11 @@ function TopenRouterConfigForm(props: {
             'TopenRouter supports AIGC images only; real-person verification is not required.'
           )}
         </p>
-        <p className='text-muted-foreground text-sm'>
-          {t('Select a channel to complete this configuration.')}
-        </p>
+        {props.config.channel_id === 0 && (
+          <p className='text-muted-foreground text-sm'>
+            {t('Select a channel to complete this configuration.')}
+          </p>
+        )}
         {!props.config.available && (
           <Alert>
             <AlertDescription>
@@ -196,6 +202,9 @@ function TopenRouterConfigForm(props: {
             </AlertDescription>
           </Alert>
         )}
+        <MaterialCredentialNotice
+          needsReentry={props.config.credentials_need_reentry}
+        />
         <Form {...form}>
           <form
             noValidate
@@ -304,7 +313,7 @@ function TopenRouterConfigForm(props: {
                       spellCheck={false}
                     />
                   </FormControl>
-                  {props.config.token_configured && (
+                  {credentials.token_configured && (
                     <FormDescription>
                       {t('Leave blank to keep the existing credential')}
                     </FormDescription>
@@ -324,7 +333,7 @@ function TopenRouterConfigForm(props: {
             props.config.configured &&
             props.config.available &&
             props.config.channel_id > 0 &&
-            props.config.token_configured
+            credentials.token_configured
           }
           disabled={isSaving}
           testing={isTesting}

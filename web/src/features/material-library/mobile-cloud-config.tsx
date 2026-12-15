@@ -46,6 +46,7 @@ import {
   mobileCloudConfigSchema,
   type MobileCloudConfigFormValues,
 } from './lib/mobile-cloud-config-schema'
+import { MaterialCredentialNotice } from './material-credential-notice'
 import { MaterialIntegrationTest } from './material-integration-test'
 import type { MobileCloudConfig } from './types'
 
@@ -95,8 +96,11 @@ function MobileCloudConfigForm(props: {
     () => ({ saved: props.config, draftRevision }),
     [props.config, draftRevision]
   )
+  const credentials = props.config.credentials_need_reentry
+    ? { access_key_masked: '', secret_key_configured: false }
+    : props.config
   const form = useForm<MobileCloudConfigFormValues>({
-    resolver: zodResolver(mobileCloudConfigSchema(props.config)),
+    resolver: zodResolver(mobileCloudConfigSchema(credentials)),
     defaultValues: {
       enabled: props.config.enabled,
       channel_id: props.config.channel_id,
@@ -127,7 +131,7 @@ function MobileCloudConfigForm(props: {
       try {
         return requireServerSuccess(
           await saveMobileCloudConfig(
-            mobileCloudConfigSchema(props.config).parse(form.getValues())
+            mobileCloudConfigSchema(credentials).parse(form.getValues())
           )
         ).data
       } catch (error) {
@@ -160,8 +164,6 @@ function MobileCloudConfigForm(props: {
     onSettled: (): void => mutation.reset(),
   })
   const isSaving = mutation.isPending || form.formState.isSubmitting
-  const encryptionUnavailable =
-    props.config.configured && !props.config.encryption_ready
   const disabled = isSaving || isTesting || !props.config.available
 
   return (
@@ -191,19 +193,9 @@ function MobileCloudConfigForm(props: {
             </AlertDescription>
           </Alert>
         )}
-        {props.config.available && !props.config.encryption_ready && (
-          <Alert>
-            <AlertDescription>
-              {encryptionUnavailable
-                ? t(
-                    'The saved credentials cannot be decrypted. Restore the backend encryption key.'
-                  )
-                : t(
-                    'Credential encryption is set up automatically when you save. No manual key setup is needed.'
-                  )}
-            </AlertDescription>
-          </Alert>
-        )}
+        <MaterialCredentialNotice
+          needsReentry={props.config.credentials_need_reentry}
+        />
         {props.config.channel_id === 0 && (
           <Alert>
             <AlertDescription>
@@ -303,11 +295,11 @@ function MobileCloudConfigForm(props: {
                       disabled={disabled}
                       autoComplete='off'
                       spellCheck={false}
-                      placeholder={props.config.access_key_masked || undefined}
+                      placeholder={credentials.access_key_masked || undefined}
                     />
                   </FormControl>
                   <FormDescription>
-                    {props.config.access_key_masked
+                    {credentials.access_key_masked
                       ? t(
                           'Leave blank to keep the saved access key. Enter a new key to replace it.'
                         )
@@ -332,7 +324,7 @@ function MobileCloudConfigForm(props: {
                     />
                   </FormControl>
                   <FormDescription>
-                    {props.config.secret_key_configured
+                    {credentials.secret_key_configured
                       ? t(
                           'Leave blank to keep the saved secret key. Enter a new key to replace it.'
                         )
@@ -385,7 +377,7 @@ function MobileCloudConfigForm(props: {
           ready={
             props.config.configured &&
             props.config.available &&
-            props.config.encryption_ready &&
+            !props.config.credentials_need_reentry &&
             props.config.channel_id > 0
           }
           disabled={isSaving}

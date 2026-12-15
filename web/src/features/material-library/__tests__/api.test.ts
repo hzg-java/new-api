@@ -375,7 +375,7 @@ it('keeps saved Mobile Cloud configuration when an older background GET finishes
     available: true,
     enabled: true,
     configured: true,
-    encryption_ready: true,
+    credentials_need_reentry: false,
     endpoint: 'https://old.example.test',
     access_key_masked: '********old',
     secret_key_configured: true,

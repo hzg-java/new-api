@@ -21,7 +21,7 @@ const initialConfig = {
   available: true,
   enabled: true,
   configured: false,
-  encryption_ready: true,
+  credentials_need_reentry: false,
   endpoint: 'https://materials.example.test',
   access_key_masked: '',
   secret_key_configured: false,
@@ -158,7 +158,7 @@ describe('Mobile Cloud configuration', () => {
   it.each([
     { configured: false },
     { available: false },
-    { encryption_ready: false },
+    { credentials_need_reentry: true },
     { channel_id: 0 },
   ])(
     'disables manual execution for unusable saved configuration %j',
@@ -446,7 +446,7 @@ describe('Mobile Cloud configuration', () => {
     expect(channel).toHaveValue(42)
   })
 
-  it('allows correcting a legacy unbound configuration without blocking on encryption readiness', async () => {
+  it('allows correcting a legacy unbound configuration', async () => {
     vi.mocked(api.get).mockResolvedValue({
       data: {
         success: true,
@@ -454,7 +454,6 @@ describe('Mobile Cloud configuration', () => {
           ...savedConfig,
           channel_id: 0,
           channel_name: '',
-          encryption_ready: false,
         },
       },
     })
@@ -743,12 +742,12 @@ describe('Mobile Cloud configuration', () => {
     {
       available: false,
       enabled: false,
-      encryption_ready: true,
+      credentials_need_reentry: false,
       instruction:
         'Mobile Cloud material integration is unavailable. Check the backend service, then reload this page.',
     },
   ])(
-    'disables saving and explains setup when available=$available and encryption_ready=$encryption_ready',
+    'disables saving and explains setup when available=$available',
     async (state) => {
       vi.mocked(api.get).mockImplementation(async (url) => ({
         data: {
@@ -776,44 +775,57 @@ describe('Mobile Cloud configuration', () => {
     }
   )
 
-  it('allows the first save without a manually configured encryption key', async () => {
-    vi.mocked(api.get).mockImplementation(async (url) => ({
+  it('requires both keys again for legacy credentials and retains the channel', async () => {
+    vi.mocked(api.get).mockResolvedValue({
       data: {
         success: true,
-        data:
-          url === configPath
-            ? { ...initialConfig, encryption_ready: false }
-            : [],
+        data: {
+          ...initialConfig,
+          credentials_need_reentry: true,
+          enabled: false,
+          channel_id: 42,
+          pool_id: 'test-pool',
+        },
       },
-    }))
+    })
     const user = userEvent.setup()
     renderSettings()
-    expect(await screen.findByLabelText('Access key (AK)')).toBeEnabled()
-    await enterCredentials(user)
-    await user.click(screen.getByRole('button', { name: 'Save configuration' }))
-    await waitFor(() => expect(api.put).toHaveBeenCalledTimes(1))
-    expect(screen.queryByText(/restart it/)).not.toBeInTheDocument()
-  })
-
-  it('warns about unavailable encryption without blocking channel configuration', async () => {
-    vi.mocked(api.get).mockImplementation(async (url) => ({
-      data: {
-        success: true,
-        data:
-          url === configPath ? { ...savedConfig, encryption_ready: false } : [],
-      },
-    }))
-    renderSettings()
-    expect(await screen.findByLabelText('Access key (AK)')).toBeEnabled()
+    const access = await screen.findByLabelText('Access key (AK)')
     expect(
-      screen.getByRole('button', { name: 'Save configuration' })
-    ).toBeEnabled()
-    expect(
-      screen.getByText(
-        'The saved credentials cannot be decrypted. Restore the backend encryption key.'
-      )
+      screen.getByText(/Re-enter all credentials/).closest('[role="alert"]')
     ).toBeVisible()
+    expect(screen.getByText(/stored unencrypted/)).toBeVisible()
+    expect(screen.getByLabelText('Channel ID')).toHaveValue(42)
+    expect(screen.getByRole('switch')).not.toBeChecked()
+    const save = screen.getByRole('button', { name: 'Save configuration' })
+    await user.click(save)
+    expect(access).toHaveAttribute('aria-invalid', 'true')
+    const secret = screen.getByLabelText('Secret key (SK)')
+    await user.type(access, 'test-ak')
+    await user.click(save)
+    expect(secret).toHaveAttribute('aria-invalid', 'true')
     expect(api.put).not.toHaveBeenCalled()
+    await user.type(secret, 'test-sk')
+    expect(screen.getByRole('button', { name: 'Execute' })).toBeDisabled()
+    vi.mocked(api.get).mockResolvedValue({
+      data: { success: true, data: savedConfig },
+    })
+    await user.click(save)
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Execute' })).toBeEnabled()
+    )
+    expect(
+      screen.queryByText(/Re-enter all credentials/)
+    ).not.toBeInTheDocument()
+    expect(api.put).toHaveBeenCalledWith(
+      configPath,
+      expect.objectContaining({
+        channel_id: 42,
+        enabled: false,
+        access_key: 'test-ak',
+        secret_key: 'test-sk',
+      })
+    )
   })
 
   it('keeps advanced settings collapsed and supports Enter and Space keyboard toggles without a connection test', async () => {

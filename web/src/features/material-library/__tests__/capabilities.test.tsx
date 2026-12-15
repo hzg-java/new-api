@@ -11,7 +11,7 @@ const mobileCloudConfig = {
   available: true,
   enabled: true,
   configured: false,
-  encryption_ready: true,
+  credentials_need_reentry: false,
   channel_id: 3,
   channel_name: 'Mobile Cloud channel',
   endpoint: 'https://materials.example.test',
@@ -25,6 +25,7 @@ const topenRouterConfig = {
   configured: false,
   endpoint: 'https://tp-api.chinadatapay.com:8000',
   token_configured: false,
+  credentials_need_reentry: false,
   channel_id: 0,
   channel_name: '',
 }
